@@ -5,7 +5,7 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
     MessageHandler, ContextTypes, filters,
@@ -123,41 +123,35 @@ def admins_for(permission):
 
 # ================= КЛАВИАТУРЫ =================
 
+USER_BUTTONS = [
+    ["🎁 Бесплатный тестовый номер", "🛒 Магазин"],
+    ["⭐ Купить звёзды", "💰 Мой баланс"],
+    ["👤 Профиль", "📞 Поддержка"],
+]
+ADMIN_BUTTONS = [
+    ["🛒 Запросы покупок", "⭐ Покупки звёзд", "📊 Статистика"],
+    ["📦 Товары", "➕ Создать товар", "✏️ Изменить товар"],
+    ["🔄 Активность товара", "🗑 Удалить товар", "💰 Начислить баланс"],
+    ["⚠️ Выдать предупреждение", "🏪 Статус магазина"],
+    ["👑 Выдать админку", "🚫 Снять админку"],
+    ["🔐 Управление правами", "👥 Список админов"],
+    ["⬅️ Выйти из админки"],
+]
+
 def main_keyboard(uid):
-    rows = [
-        [InlineKeyboardButton("🎁 Бесплатный тестовый номер", callback_data="free")],
-        [InlineKeyboardButton("🛒 Магазин", callback_data="shop")],
-        [InlineKeyboardButton("⭐ Купить звёзды", callback_data="stars_buy")],
-        [InlineKeyboardButton("💰 Мой баланс", callback_data="balance")],
-        [InlineKeyboardButton("👤 Профиль", callback_data="profile")],
-        [InlineKeyboardButton("📞 Поддержка", url="https://t.me/Tyrbo_officiall")],
-    ]
+    rows = [row[:] for row in USER_BUTTONS]
     if is_admin(uid):
-        rows.append([InlineKeyboardButton("👑 Админ-панель", callback_data="admin")])
-    return InlineKeyboardMarkup(rows)
-
-
-def back_menu():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⬅️ Главное меню", callback_data="home")]
-    ])
-
+        rows.append(["👑 Админ-панель"])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 def admin_keyboard(uid):
-    rows = [
-        [InlineKeyboardButton("🛒 Покупки товаров", callback_data="admin_product_orders")],
-        [InlineKeyboardButton("⭐ Покупки звёзд", callback_data="admin_star_orders")],
-        [InlineKeyboardButton("📦 Управление товарами", callback_data="manage_products")],
-        [InlineKeyboardButton("💰 Начислить внутренний баланс", callback_data="credit")],
-        [InlineKeyboardButton("⚠️ Выдать предупреждение", callback_data="warning")],
-        [InlineKeyboardButton("🏪 Переключить магазин", callback_data="toggle_shop")],
-        [InlineKeyboardButton("📊 Статистика", callback_data="stats")],
-    ]
-    if is_owner(uid):
-        rows.append([InlineKeyboardButton("👥 Администраторы и права", callback_data="admins_help")])
-    rows.append([InlineKeyboardButton("⬅️ Главное меню", callback_data="home")])
-    return InlineKeyboardMarkup(rows)
+    rows = [row[:] for row in ADMIN_BUTTONS]
+    if not is_owner(uid):
+        rows = [row for row in rows if row not in (["👑 Выдать админку", "🚫 Снять админку"], ["🔐 Управление правами", "👥 Список админов"])]
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
+def back_menu():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Главное меню", callback_data="home")]])
 
 # ================= СТАРТ / КОМАНДЫ =================
 
@@ -175,7 +169,7 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(uid):
         await update.message.reply_text("⛔ Доступ запрещён.")
         return
-    await update.message.reply_text("👑 Админ-панель", reply_markup=admin_keyboard(uid))
+    await update.message.reply_text("👑 Админ-панель. Выбери действие:", reply_markup=admin_keyboard(uid))
 
 
 async def grantadmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -681,11 +675,100 @@ async def edit_product(query, context, pid):
     )
 
 
+
+async def send_orders_reply(update, kind):
+    collection = db["star_requests"] if kind == "star" else db["requests"]
+    rows=[]
+    for rid, item in collection.items():
+        if item.get("status") == "pending":
+            label = f"#{rid} — ID {item.get('user_id','?')}"
+            rows.append([InlineKeyboardButton(label, callback_data=f"open_{'star' if kind=='star' else 'product'}:{rid}")])
+    if not rows: await update.message.reply_text("Ожидающих заявок нет.")
+    else: await update.message.reply_text("Ожидающие заявки:", reply_markup=InlineKeyboardMarkup(rows))
+
 # ================= ТЕКСТОВЫЕ ДЕЙСТВИЯ =================
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await admin_reply_text(update, context):
         return
+
+    text = update.message.text.strip()
+    uid = update.effective_user.id
+    # Нижняя клавиатура: навигационные кнопки обрабатываются как команды, а не как ввод в чат.
+    if text in {"👑 Админ-панель", "⬅️ Выйти из админки"}:
+        context.user_data.pop("flow", None)
+        context.user_data.pop("admin_mode", None)
+        if text == "👑 Админ-панель":
+            if not is_admin(uid):
+                await update.message.reply_text("⛔ Доступ запрещён.", reply_markup=main_keyboard(uid))
+                return
+            await update.message.reply_text("👑 Админ-панель. Выбери действие:", reply_markup=admin_keyboard(uid))
+        else:
+            await update.message.reply_text("🏠 Главное меню StroGram", reply_markup=main_keyboard(uid))
+        return
+
+    if text in {"🎁 Бесплатный тестовый номер", "🛒 Магазин", "⭐ Купить звёзды", "💰 Мой баланс", "👤 Профиль", "📞 Поддержка"} and not context.user_data.get("flow") and not context.user_data.get("admin_mode"):
+        if text == "🎁 Бесплатный тестовый номер":
+            user = get_user(uid)
+            if user["free_number_used"]:
+                msg = "❌ Бесплатный тестовый номер уже использован."
+            else:
+                user["free_number_used"] = True; save_db()
+                msg = "🎁 Тестовый номер: +999000000000\n\nЭто демонстрационный номер. Он не принимает реальные SMS."
+            await update.message.reply_text(msg, reply_markup=main_keyboard(uid)); return
+        if text == "🛒 Магазин":
+            if not db["shop_active"]:
+                await update.message.reply_text("🏪 Магазин временно закрыт."); return
+            rows = [[InlineKeyboardButton(f"{v['name']} — {v['price']} ₽", callback_data=f"buy_product:{k}")] for k,v in db["products"].items() if v.get("active")]
+            await update.message.reply_text("🛒 МАГАЗИН STROGRAM\nВыбери товар:", reply_markup=InlineKeyboardMarkup(rows or [[InlineKeyboardButton("Товаров пока нет", callback_data="home")]])); return
+        if text == "⭐ Купить звёзды":
+            context.user_data["flow"] = {"kind":"stars", "step":"amount"}
+            await update.message.reply_text("⭐ Покупка звёзд StroGram\nКурс: 100 звёзд StroGram = 5 настоящих Telegram Stars.\nМинимум — 100, количество должно быть кратно 20.\n\nНапиши количество звёзд StroGram:"); return
+        if text == "💰 Мой баланс":
+            user=get_user(uid); await update.message.reply_text(f"💰 Внутренний баланс: {user['balance']} ₽\n⭐ Звёзды StroGram: {user['stars']} ⭐"); return
+        if text == "👤 Профиль":
+            user=get_user(uid); await update.message.reply_text(f"👤 Профиль\nID: {uid}\nБаланс: {user['balance']} ₽\nЗвёзды StroGram: {user['stars']} ⭐\nПредупреждений: {len(user['warnings'])}"); return
+        await update.message.reply_text("Поддержка: @Tyrbo_officiall"); return
+
+    admin_buttons = {"🛒 Запросы покупок", "⭐ Покупки звёзд", "📊 Статистика", "📦 Товары", "➕ Создать товар", "✏️ Изменить товар", "🔄 Активность товара", "🗑 Удалить товар", "💰 Начислить баланс", "⚠️ Выдать предупреждение", "🏪 Статус магазина", "👑 Выдать админку", "🚫 Снять админку", "🔐 Управление правами", "👥 Список админов"}
+    if text in admin_buttons:
+        if not is_admin(uid):
+            await update.message.reply_text("⛔ Доступ запрещён.", reply_markup=main_keyboard(uid)); return
+        if text == "🛒 Запросы покупок":
+            if not can(uid,"requests"): await update.message.reply_text("⛔ Нет доступа."); return
+            await update.message.reply_text("Выбери тип заявок:", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛒 Покупки товаров",callback_data="admin_product_orders")],[InlineKeyboardButton("⭐ Покупки звёзд",callback_data="admin_star_orders")]])); return
+        if text == "⭐ Покупки звёзд":
+            if not can(uid,"requests"): await update.message.reply_text("⛔ Нет доступа."); return
+            await send_orders_reply(update, "star"); return
+        if text == "📊 Статистика":
+            if not can(uid,"stats"): await update.message.reply_text("⛔ Нет доступа."); return
+            await update.message.reply_text(f"📊 СТАТИСТИКА\nПользователей: {len(db['users'])}\nТоваров: {len(db['products'])}\nЗаявок товаров: {len(db['requests'])}\nЗаявок звёзд: {len(db['star_requests'])}"); return
+        if text in {"📦 Товары","✏️ Изменить товар","🔄 Активность товара","🗑 Удалить товар"}:
+            if not can(uid,"products"): await update.message.reply_text("⛔ Нет доступа."); return
+            rows=[]
+            for pid,item in db["products"].items():
+                rows.append([InlineKeyboardButton(f"{item['name']} ({'вкл' if item.get('active') else 'выкл'})",callback_data=f"edit_product:{pid}")])
+            if text == "📦 Товары": rows.append([InlineKeyboardButton("➕ Добавить товар",callback_data="add_product")])
+            await update.message.reply_text("📦 Товары:",reply_markup=InlineKeyboardMarkup(rows or [[InlineKeyboardButton("Нет товаров",callback_data="admin")]])); return
+        if text == "➕ Создать товар":
+            if not can(uid,"products"): await update.message.reply_text("⛔ Нет доступа."); return
+            context.user_data["admin_mode"]="add_product_name"; await update.message.reply_text("Напиши название нового товара:"); return
+        if text == "💰 Начислить баланс":
+            if not can(uid,"balance"): await update.message.reply_text("⛔ Нет доступа."); return
+            context.user_data["admin_mode"]="credit"; await update.message.reply_text("Отправь Telegram ID и сумму через пробел:"); return
+        if text == "⚠️ Выдать предупреждение":
+            if not can(uid,"warnings"): await update.message.reply_text("⛔ Нет доступа."); return
+            context.user_data["admin_mode"]="warning"; await update.message.reply_text("Отправь Telegram ID и причину:"); return
+        if text == "🏪 Статус магазина":
+            if not can(uid,"shop"): await update.message.reply_text("⛔ Нет доступа."); return
+            db["shop_active"]=not db["shop_active"]; save_db(); await update.message.reply_text("Магазин " + ("включён" if db["shop_active"] else "выключен") + "."); return
+        if text in {"👑 Выдать админку","🚫 Снять админку","🔐 Управление правами","👥 Список админов"}:
+            if not is_owner(uid): await update.message.reply_text("⛔ Только владелец."); return
+            if text == "👑 Выдать админку": context.user_data["admin_mode"]="grantadmin"; await update.message.reply_text("Отправь Telegram ID нового администратора:"); return
+            if text == "🚫 Снять админку": context.user_data["admin_mode"]="revokeadmin"; await update.message.reply_text("Отправь Telegram ID администратора:"); return
+            if text == "🔐 Управление правами": context.user_data["admin_mode"]="setrights"; await update.message.reply_text("Формат: ID products,balance,shop,warnings,stats,requests"); return
+            names=[f"{aid}: {info.get('permissions',[])}" for aid,info in db["admins"].items()]
+            await update.message.reply_text("👥 Администраторы:\n" + ("\n".join(names) if names else "Пока нет дополнительных администраторов.")); return
 
     flow = context.user_data.get("flow")
     if flow:
@@ -706,7 +789,27 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     text = update.message.text.strip()
 
-    if mode == "credit":
+    if mode == "grantadmin":
+        if not is_owner(uid): return
+        if not text.isdigit():
+            await update.message.reply_text("Нужен числовой Telegram ID."); return
+        db["admins"][text] = {"permissions": ["requests"]}; save_db()
+        await update.message.reply_text("✅ Админка выдана.")
+    elif mode == "revokeadmin":
+        if not is_owner(uid): return
+        if not text.isdigit() or int(text) == OWNER_ID:
+            await update.message.reply_text("Укажи ID другого администратора."); return
+        db["admins"].pop(text, None); save_db(); await update.message.reply_text("✅ Админка снята.")
+    elif mode == "setrights":
+        if not is_owner(uid): return
+        try:
+            target, rights_text = text.split(maxsplit=1); rights=set(rights_text.split(","))
+            if target not in db["admins"] or not rights.issubset(PERMISSIONS): raise ValueError
+            db["admins"][target]["permissions"] = sorted(rights); save_db()
+            await update.message.reply_text("✅ Права обновлены.")
+        except Exception:
+            await update.message.reply_text("Формат: ID products,balance,shop,warnings,stats,requests"); return
+    elif mode == "credit":
         if not can(uid, "balance"):
             return
         try:
@@ -811,10 +914,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = query.from_user.id
 
     if data == "home":
-        await query.edit_message_text(
-            "🏠 Главное меню StroGram",
-            reply_markup=main_keyboard(uid)
-        )
+        await query.message.reply_text("🏠 Главное меню StroGram", reply_markup=main_keyboard(uid))
 
     elif data == "shop":
         await show_shop(query)
@@ -864,10 +964,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not is_admin(uid):
             await query.message.reply_text("Доступ запрещён.")
             return
-        await query.edit_message_text(
-            "👑 АДМИН-ПАНЕЛЬ StroGram",
-            reply_markup=admin_keyboard(uid)
-        )
+        await query.message.reply_text("👑 АДМИН-ПАНЕЛЬ StroGram", reply_markup=admin_keyboard(uid))
 
     elif data == "admin_star_orders":
         await list_orders(query, "star")
