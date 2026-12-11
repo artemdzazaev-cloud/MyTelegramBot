@@ -81,6 +81,28 @@ def admin_reply_keyboard(uid):
     rows.append([KeyboardButton(ADMIN_BUTTONS["exit"])])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
+
+USER_BUTTONS = {
+    "free": "🎁 Бесплатный тестовый номер",
+    "shop": "🛒 Магазин",
+    "stars": "⭐ Купить звёзды",
+    "balance": "💰 Мой баланс",
+    "profile": "👤 Профиль",
+    "support": "📞 Поддержка",
+    "admin": "👑 Админ-панель",
+}
+
+def user_reply_keyboard(uid):
+    rows = [
+        [KeyboardButton(USER_BUTTONS["free"])],
+        [KeyboardButton(USER_BUTTONS["shop"]), KeyboardButton(USER_BUTTONS["stars"])],
+        [KeyboardButton(USER_BUTTONS["balance"]), KeyboardButton(USER_BUTTONS["profile"])],
+        [KeyboardButton(USER_BUTTONS["support"])],
+    ]
+    if is_admin(uid):
+        rows.append([KeyboardButton(USER_BUTTONS["admin"])])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
 # ================= БАЗА =================
 
 def load_db():
@@ -620,6 +642,50 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mode = context.user_data.get("admin_mode")
     uid = update.effective_user.id
 
+    # Нижние кнопки пользовательского меню
+    user_actions = {value: key for key, value in USER_BUTTONS.items()}
+    user_action = user_actions.get(text)
+    if user_action:
+        if user_action == "admin":
+            if not is_admin(uid):
+                await msg.reply_text("⛔ Доступ запрещён.", reply_markup=user_reply_keyboard(uid))
+                return
+            await msg.reply_text("👑 Админ-панель открыта. Управление — кнопками снизу.", reply_markup=admin_reply_keyboard(uid))
+            await msg.reply_text("Дополнительные разделы:", reply_markup=admin_inline_keyboard(uid))
+            return
+        if user_action == "shop":
+            if not db["shop_active"]:
+                await msg.reply_text("🏪 Магазин временно закрыт.")
+                return
+            rows = [[InlineKeyboardButton(f"{v['name']} — {v['price']} ₽", callback_data=f"buy_product:{k}")] for k, v in db["products"].items() if v.get("active")]
+            rows.append([InlineKeyboardButton("⬅️ Главное меню", callback_data="home")])
+            await msg.reply_text("🛒 МАГАЗИН STROGRAM\nВыбери товар:", reply_markup=InlineKeyboardMarkup(rows))
+            return
+        if user_action == "stars":
+            context.user_data["flow"] = {"kind": "stars", "step": "amount"}
+            await msg.reply_text("⭐ Сколько звёзд хочешь купить? Минимум 20. Курс 1:1.")
+            return
+        if user_action == "balance":
+            user = get_user(uid)
+            await msg.reply_text(f"💰 Внутренний баланс: {user['balance']} ₽\n⭐ Звёзды StroGram: {user['stars']} ⭐")
+            return
+        if user_action == "profile":
+            user = get_user(uid)
+            await msg.reply_text(f"👤 Профиль StroGram\nID: {uid}\nБаланс: {user['balance']} ₽\nЗвёзды StroGram: {user['stars']} ⭐\nПредупреждений: {len(user['warnings'])}")
+            return
+        if user_action == "free":
+            user = get_user(uid)
+            if user["free_number_used"]:
+                await msg.reply_text("❌ Бесплатный тестовый номер уже использован.")
+            else:
+                user["free_number_used"] = True
+                save_db()
+                await msg.reply_text("🎁 Тестовый номер: +999000000000\nЭто демонстрационный номер, он не принимает реальные SMS.")
+            return
+        if user_action == "support":
+            await msg.reply_text("📞 Поддержка: https://t.me/Tyrbo_officiall")
+            return
+
     # Нижние кнопки админ-панели
     button_actions = {value: key for key, value in ADMIN_BUTTONS.items()}
     action = button_actions.get(text)
@@ -629,7 +695,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if action == "exit":
             context.user_data.pop("admin_mode", None)
-            await msg.reply_text("Ты вышел из админ-панели.", reply_markup=ReplyKeyboardRemove())
+            await msg.reply_text("Ты вышел из админ-панели.", reply_markup=user_reply_keyboard(uid))
             await msg.reply_text("Главное меню:", reply_markup=main_keyboard(uid))
             return
         if action == "warning":
