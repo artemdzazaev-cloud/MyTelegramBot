@@ -1,37 +1,38 @@
 import os
 import json
 import random
+from datetime import datetime, timezone
 
 from telegram import (
     Update,
     ReplyKeyboardMarkup,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
-    LabeledPrice,
 )
 from telegram.ext import (
     Application,
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
-    PreCheckoutQueryHandler,
     ContextTypes,
     filters,
 )
 
-# ---------------- НАСТРОЙКИ ----------------
+# =============== НАСТРОЙКИ ===============
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = 8755199628
+PAYMENT_USERNAME = "@Tyrbo_officiall"
 DB_FILE = "strogram_db.json"
 
 PERMISSIONS = {
-    "products": "📦 Управление товарами",
-    "balance": "💰 Начисление баланса",
-    "shop": "🏪 Управление магазином",
-    "admins": "👥 Управление администраторами",
-    "warnings": "⚠️ Выдача предупреждений",
-    "stats": "📊 Просмотр статистики",
+    "products": "Товары",
+    "balance": "Баланс",
+    "shop": "Магазин",
+    "admins": "Администраторы",
+    "warnings": "Предупреждения",
+    "stats": "Статистика",
+    "requests": "Запросы покупок",
 }
 
 DEFAULT_PRODUCTS = {
@@ -42,7 +43,7 @@ DEFAULT_PRODUCTS = {
 }
 
 
-# ---------------- БАЗА ДАННЫХ ----------------
+# =============== БАЗА ДАННЫХ ===============
 
 def load_db():
     if not os.path.exists(DB_FILE):
@@ -52,7 +53,7 @@ def load_db():
         with open(DB_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
             return data if isinstance(data, dict) else {}
-    except (json.JSONDecodeError, OSError):
+    except (OSError, json.JSONDecodeError):
         return {}
 
 
@@ -63,20 +64,23 @@ def save_db(db):
 
 def setup_db(db):
     db.setdefault("_settings", {})
-    settings = db["_settings"]
-    settings.setdefault("shop_active", True)
-    settings.setdefault("products", {})
-    settings.setdefault("admins", {})
+    s = db["_settings"]
 
-    # Перенос старого списка администраторов в новый формат
-    if isinstance(settings["admins"], list):
-        settings["admins"] = {
-            str(admin_id): list(PERMISSIONS.keys())
-            for admin_id in settings["admins"]
+    s.setdefault("shop_active", True)
+    s.setdefault("products", {})
+    s.setdefault("admins", {})
+    s.setdefault("requests", {})
+    s.setdefault("next_request_id", 1)
+
+    # Перенос старого списка администраторов
+    if isinstance(s["admins"], list):
+        s["admins"] = {
+            str(admin_id): []
+            for admin_id in s["admins"]
         }
 
-    for product_id, product in DEFAULT_PRODUCTS.items():
-        settings["products"].setdefault(product_id, product.copy())
+    for pid, product in DEFAULT_PRODUCTS.items():
+        s["products"].setdefault(pid, product.copy())
 
 
 def get_user(db, user_id):
@@ -100,7 +104,7 @@ def get_user(db, user_id):
     return user
 
 
-# ---------------- ПРАВА ----------------
+# =============== ПРАВА ===============
 
 def is_owner(user_id):
     return int(user_id) == OWNER_ID
@@ -112,8 +116,7 @@ def get_permissions(db, user_id):
     if is_owner(user_id):
         return list(PERMISSIONS.keys())
 
-    admins = db["_settings"]["admins"]
-    return admins.get(str(user_id), [])
+    return db["_settings"]["admins"].get(str(user_id), [])
 
 
 def is_admin(db, user_id):
@@ -124,10 +127,10 @@ def has_permission(db, user_id, permission):
     return permission in get_permissions(db, user_id)
 
 
-# ---------------- МЕНЮ ----------------
+# =============== МЕНЮ ===============
 
-def make_menu(db, user_id):
-    buttons = [
+def user_menu(db, user_id):
+    rows = [
         ["📱 Получить номер", "📋 Мои номера"],
         ["🛒 Магазин", "💰 Мой баланс"],
         ["➕ Пополнить", "👤 Мой профиль"],
@@ -135,59 +138,63 @@ def make_menu(db, user_id):
     ]
 
     if is_admin(db, user_id):
-        buttons.append(["👑 Админ-панель"])
+        rows.append(["👑 Админ-панель"])
 
-    return ReplyKeyboardMarkup(buttons, resize_keyboard=True)
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
-def make_admin_menu(db, user_id):
-    buttons = []
+def admin_menu(db, user_id):
+    rows = []
 
     if has_permission(db, user_id, "products"):
-        buttons += [
+        rows += [
             ["📦 Товары", "➕ Создать товар"],
             ["✏️ Изменить товар", "🔄 Активность товара"],
             ["🗑 Удалить товар"],
         ]
 
     if has_permission(db, user_id, "balance"):
-        buttons.append(["💰 Начислить баланс"])
+        rows.append(["💰 Начислить баланс"])
 
     if has_permission(db, user_id, "warnings"):
-        buttons.append(["⚠️ Выдать предупреждение"])
+        rows.append(["⚠️ Выдать предупреждение"])
 
     if has_permission(db, user_id, "shop"):
-        buttons.append(["🏪 Статус магазина"])
+        rows.append(["🏪 Статус магазина"])
+
+    if has_permission(db, user_id, "requests"):
+        rows.append(["📥 Запросы покупок"])
 
     if has_permission(db, user_id, "stats"):
-        buttons.append(["📊 Статистика"])
+        rows.append(["📊 Статистика"])
 
     if is_owner(user_id):
-        buttons += [
+        rows += [
             ["👥 Выдать админку", "🚫 Снять админку"],
-            ["🔐 Выдать или забрать права", "📋 Список админов"],
+            ["🔐 Управление правами", "📋 Список админов"],
         ]
 
-    buttons.append(["⬅️ Выйти из админки"])
-    return ReplyKeyboardMarkup(buttons, resize_keyboard=True)
+    rows.append(["⬅️ Выйти из админки"])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
-# ---------------- ЗАПУСК ----------------
+# =============== СТАРТ ===============
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+
     db = load_db()
     setup_db(db)
     get_user(db, user_id)
     save_db(db)
 
-    context.user_data["admin_mode"] = False
+    context.user_data.clear()
 
     await update.message.reply_text(
         "👋 Добро пожаловать в StroGram!\n\n"
         "🎁 Один бесплатный тестовый номер доступен каждому.\n"
-        "⭐ Покупки в магазине оплачиваются Telegram Stars.",
-        reply_markup=make_menu(db, user_id),
+        "🛒 В магазине можно посмотреть доступные товары.",
+        reply_markup=user_menu(db, user_id),
     )
 
 
@@ -197,492 +204,19 @@ async def open_admin(update, context):
     setup_db(db)
 
     if not is_admin(db, user_id):
-        await update.message.reply_text("⛔ Доступ запрещён.")
+        await update.effective_message.reply_text("⛔ Доступ запрещён.")
         return
 
     context.user_data["admin_mode"] = True
     context.user_data.pop("admin_action", None)
 
-    await update.message.reply_text(
-        "👑 StroGram — АДМИН-ПАНЕЛЬ\n\n"
-        "Выбери нужное действие.",
-        reply_markup=make_admin_menu(db, user_id),
+    await update.effective_message.reply_text(
+        "👑 StroGram — АДМИН-ПАНЕЛЬ",
+        reply_markup=admin_menu(db, user_id),
     )
 
 
-# ---------------- ТОВАРЫ ----------------
-
-async def show_products(update, context, db):
-    products = db["_settings"]["products"]
-    lines = ["📦 ТОВАРЫ StroGram\n"]
-
-    for product_id, product in products.items():
-        status = "🟢 Активен" if product["active"] else "🔴 Выключен"
-        lines.append(
-            f"ID: {product_id}\n"
-            f"Название: {product['name']}\n"
-            f"Цена: {product['price']} ⭐\n"
-            f"Статус: {status}\n"
-        )
-
-    if not products:
-        lines.append("Товаров пока нет.")
-
-    await update.message.reply_text("\n".join(lines))
-
-
-# ---------------- АДМИН-ДЕЙСТВИЯ ----------------
-
-async def handle_admin(update, context, text, db):
-    user_id = update.effective_user.id
-    settings = db["_settings"]
-    products = settings["products"]
-    action = context.user_data.get("admin_action")
-
-    if text == "⬅️ Выйти из админки":
-        context.user_data["admin_mode"] = False
-        context.user_data.pop("admin_action", None)
-        await update.message.reply_text(
-            "Ты вышел из админ-панели.",
-            reply_markup=make_menu(db, user_id),
-        )
-        return
-
-    # Показать права
-    if text == "🔐 Выдать или забрать права":
-        if not is_owner(user_id):
-            await update.message.reply_text("⛔ Только владелец может менять права.")
-            return
-
-        context.user_data["admin_action"] = "permissions_id"
-        await update.message.reply_text(
-            "Отправь Telegram ID администратора, которому нужно изменить права."
-        )
-        return
-
-    # Выдать админку
-    if text == "👥 Выдать админку":
-        if not is_owner(user_id):
-            await update.message.reply_text("⛔ Только владелец может выдавать админку.")
-            return
-
-        context.user_data["admin_action"] = "grant_admin"
-        await update.message.reply_text("Отправь Telegram ID нового администратора.")
-        return
-
-    # Снять админку
-    if text == "🚫 Снять админку":
-        if not is_owner(user_id):
-            await update.message.reply_text("⛔ Только владелец может снимать админку.")
-            return
-
-        context.user_data["admin_action"] = "revoke_admin"
-        await update.message.reply_text("Отправь Telegram ID администратора.")
-        return
-
-    # Список администраторов
-    if text == "📋 Список админов":
-        if not is_owner(user_id):
-            await update.message.reply_text("⛔ Только владелец может смотреть этот список.")
-            return
-
-        admins = settings["admins"]
-        if not admins:
-            await update.message.reply_text("Администраторов пока нет.")
-            return
-
-        lines = ["👥 АДМИНИСТРАТОРЫ\n"]
-        for admin_id, rights in admins.items():
-            lines.append(f"ID: {admin_id}")
-            lines.append("Права: " + (", ".join(rights) if rights else "нет прав"))
-            lines.append("")
-        await update.message.reply_text("\n".join(lines))
-        return
-
-    # Просмотр товаров
-    if text == "📦 Товары":
-        if not has_permission(db, user_id, "products"):
-            await update.message.reply_text("⛔ Нет права управлять товарами.")
-            return
-        await show_products(update, context, db)
-        return
-
-    # Создание товара
-    if text == "➕ Создать товар":
-        if not has_permission(db, user_id, "products"):
-            await update.message.reply_text("⛔ Нет такого права.")
-            return
-        context.user_data["admin_action"] = "new_name"
-        await update.message.reply_text("Отправь название нового товара.")
-        return
-
-    # Изменение товара
-    if text == "✏️ Изменить товар":
-        if not has_permission(db, user_id, "products"):
-            await update.message.reply_text("⛔ Нет такого права.")
-            return
-        context.user_data["admin_action"] = "edit_id"
-        await update.message.reply_text("Отправь ID товара.")
-        return
-
-    # Включение / выключение товара
-    if text == "🔄 Активность товара":
-        if not has_permission(db, user_id, "products"):
-            await update.message.reply_text("⛔ Нет такого права.")
-            return
-        context.user_data["admin_action"] = "toggle_id"
-        await update.message.reply_text("Отправь ID товара.")
-        return
-
-    # Удаление товара
-    if text == "🗑 Удалить товар":
-        if not has_permission(db, user_id, "products"):
-            await update.message.reply_text("⛔ Нет такого права.")
-            return
-        context.user_data["admin_action"] = "delete_id"
-        await update.message.reply_text("Отправь ID товара.")
-        return
-
-    # Начисление баланса
-    if text == "💰 Начислить баланс":
-        if not has_permission(db, user_id, "balance"):
-            await update.message.reply_text("⛔ Нет такого права.")
-            return
-        context.user_data["admin_action"] = "credit_id"
-        await update.message.reply_text("Отправь Telegram ID пользователя.")
-        return
-
-    # Предупреждение
-    if text == "⚠️ Выдать предупреждение":
-        if not has_permission(db, user_id, "warnings"):
-            await update.message.reply_text("⛔ Нет такого права.")
-            return
-        context.user_data["admin_action"] = "warn_id"
-        await update.message.reply_text("Отправь Telegram ID пользователя.")
-        return
-
-    # Статус магазина
-    if text == "🏪 Статус магазина":
-        if not has_permission(db, user_id, "shop"):
-            await update.message.reply_text("⛔ Нет такого права.")
-            return
-        settings["shop_active"] = not settings["shop_active"]
-        save_db(db)
-        status = "🟢 Активен" if settings["shop_active"] else "🔴 Неактивен"
-        await update.message.reply_text(f"Статус магазина: {status}")
-        return
-
-    # Статистика
-    if text == "📊 Статистика":
-        if not has_permission(db, user_id, "stats"):
-            await update.message.reply_text("⛔ Нет такого права.")
-            return
-        users = [k for k in db if k != "_settings" and k.isdigit()]
-        await update.message.reply_text(
-            f"📊 СТАТИСТИКА\n\n"
-            f"Пользователей: {len(users)}\n"
-            f"Товаров: {len(products)}\n"
-            f"Администраторов: {len(settings['admins'])}"
-        )
-        return
-
-    # Обработка ввода ID для выдачи / снятия админки
-    if action in ("grant_admin", "revoke_admin", "permissions_id"):
-        if not is_owner(user_id):
-            context.user_data.pop("admin_action", None)
-            await update.message.reply_text("⛔ Доступ запрещён.")
-            return
-
-        try:
-            target_id = int(text.strip())
-            if target_id <= 0:
-                raise ValueError
-        except ValueError:
-            await update.message.reply_text("Нужен корректный числовой Telegram ID.")
-            return
-
-        if target_id == OWNER_ID:
-            await update.message.reply_text("Владелец уже имеет все права.")
-            context.user_data.pop("admin_action", None)
-            return
-
-        target = str(target_id)
-
-        if action == "grant_admin":
-            settings["admins"].setdefault(target, [])
-            save_db(db)
-            context.user_data.pop("admin_action", None)
-            await update.message.reply_text(
-                f"✅ Пользователь {target_id} назначен администратором.\n"
-                "Теперь можно выдать ему отдельные права через «Выдать или забрать права»."
-            )
-            return
-
-        if action == "revoke_admin":
-            if target in settings["admins"]:
-                del settings["admins"][target]
-                save_db(db)
-                answer = f"🚫 Админка пользователя {target_id} снята."
-            else:
-                answer = "Этот пользователь не является администратором."
-            context.user_data.pop("admin_action", None)
-            await update.message.reply_text(answer)
-            return
-
-        if action == "permissions_id":
-            if target not in settings["admins"]:
-                context.user_data.pop("admin_action", None)
-                await update.message.reply_text("Сначала выдай этому человеку админку.")
-                return
-
-            context.user_data["permission_target"] = target
-            context.user_data["admin_action"] = "permissions_value"
-
-            lines = [
-                "🔐 ПРАВА АДМИНИСТРАТОРА",
-                "",
-                "Отправь номера прав через запятую.",
-                "Например: products,warnings",
-                "",
-                "Доступные права:",
-            ]
-            for key, name in PERMISSIONS.items():
-                lines.append(f"{key} — {name}")
-
-            lines += [
-                "",
-                "all — выдать все права",
-                "none — забрать все права",
-            ]
-            await update.message.reply_text("\n".join(lines))
-            return
-
-    # Сохранение выбранных прав
-    if action == "permissions_value":
-        if not is_owner(user_id):
-            context.user_data.pop("admin_action", None)
-            await update.message.reply_text("⛔ Доступ запрещён.")
-            return
-
-        target = context.user_data.get("permission_target")
-        if not target or target not in settings["admins"]:
-            context.user_data.pop("admin_action", None)
-            await update.message.reply_text("Администратор не найден.")
-            return
-
-        value = text.strip().lower()
-
-        if value == "all":
-            rights = list(PERMISSIONS.keys())
-        elif value == "none":
-            rights = []
-        else:
-            rights = [item.strip() for item in value.split(",") if item.strip()]
-            invalid = [item for item in rights if item not in PERMISSIONS]
-            if invalid:
-                await update.message.reply_text(
-                    "Неизвестное право: " + ", ".join(invalid)
-                    + "\nПопробуй ещё раз."
-                )
-                return
-
-        settings["admins"][target] = list(dict.fromkeys(rights))
-        save_db(db)
-        context.user_data.pop("admin_action", None)
-        context.user_data.pop("permission_target", None)
-
-        await update.message.reply_text(
-            f"✅ Права администратора {target} обновлены.\n"
-            + ("Выданы: " + ", ".join(rights) if rights else "У него нет активных прав.")
-        )
-        return
-
-    # Создание товара: название
-    if action == "new_name":
-        if not text.strip():
-            await update.message.reply_text("Название не может быть пустым.")
-            return
-        context.user_data["new_name"] = text.strip()[:60]
-        context.user_data["admin_action"] = "new_price"
-        await update.message.reply_text("Отправь цену товара в Telegram Stars.")
-        return
-
-    # Создание товара: цена
-    if action == "new_price":
-        try:
-            price = int(text)
-            if price < 1:
-                raise ValueError
-        except ValueError:
-            await update.message.reply_text("Введи целое число больше нуля.")
-            return
-
-        context.user_data["new_price"] = price
-        context.user_data["admin_action"] = "new_active"
-        await update.message.reply_text("Активировать товар? Отправь 1 или 0.")
-        return
-
-    # Создание товара: активность
-    if action == "new_active":
-        if text not in ("0", "1"):
-            await update.message.reply_text("Отправь 1 или 0.")
-            return
-
-        ids = [int(k) for k in products if k.isdigit()]
-        product_id = str(max(ids, default=0) + 1)
-
-        products[product_id] = {
-            "name": context.user_data.pop("new_name"),
-            "price": context.user_data.pop("new_price"),
-            "active": text == "1",
-        }
-        save_db(db)
-        context.user_data.pop("admin_action", None)
-        await update.message.reply_text(f"✅ Товар создан. ID: {product_id}")
-        return
-
-    # Изменение товара: ID
-    if action == "edit_id":
-        if text not in products:
-            await update.message.reply_text("Товар с таким ID не найден.")
-            return
-        context.user_data["edit_product_id"] = text
-        context.user_data["admin_action"] = "edit_name"
-        await update.message.reply_text("Отправь новое название товара.")
-        return
-
-    if action == "edit_name":
-        if not text.strip():
-            await update.message.reply_text("Название не может быть пустым.")
-            return
-        target = context.user_data["edit_product_id"]
-        products[target]["name"] = text.strip()[:60]
-        context.user_data["admin_action"] = "edit_price"
-        await update.message.reply_text("Отправь новую цену в Stars.")
-        return
-
-    if action == "edit_price":
-        try:
-            price = int(text)
-            if price < 1:
-                raise ValueError
-        except ValueError:
-            await update.message.reply_text("Введи целое число больше нуля.")
-            return
-
-        target = context.user_data.pop("edit_product_id")
-        products[target]["price"] = price
-        save_db(db)
-        context.user_data.pop("admin_action", None)
-        await update.message.reply_text("✅ Товар изменён.")
-        return
-
-    # Переключение товара
-    if action == "toggle_id":
-        if text not in products:
-            await update.message.reply_text("Товар не найден.")
-            return
-        products[text]["active"] = not products[text]["active"]
-        save_db(db)
-        context.user_data.pop("admin_action", None)
-        status = "активирован" if products[text]["active"] else "выключен"
-        await update.message.reply_text(f"✅ Товар {status}.")
-        return
-
-    # Удаление товара
-    if action == "delete_id":
-        if text not in products:
-            await update.message.reply_text("Товар не найден.")
-            return
-        del products[text]
-        save_db(db)
-        context.user_data.pop("admin_action", None)
-        await update.message.reply_text("🗑 Товар удалён.")
-        return
-
-    # Начисление баланса: ID
-    if action == "credit_id":
-        try:
-            target_id = int(text)
-            if target_id <= 0:
-                raise ValueError
-        except ValueError:
-            await update.message.reply_text("Введи корректный Telegram ID.")
-            return
-
-        context.user_data["credit_target"] = target_id
-        context.user_data["admin_action"] = "credit_amount"
-        await update.message.reply_text("Отправь сумму для начисления.")
-        return
-
-    if action == "credit_amount":
-        try:
-            amount = int(text)
-            if amount <= 0:
-                raise ValueError
-        except ValueError:
-            await update.message.reply_text("Сумма должна быть положительным числом.")
-            return
-
-        target_id = context.user_data.pop("credit_target")
-        target_user = get_user(db, target_id)
-        target_user["balance"] += amount
-        save_db(db)
-        context.user_data.pop("admin_action", None)
-        await update.message.reply_text(
-            f"✅ Пользователю {target_id} начислено {amount}."
-        )
-        return
-
-    # Предупреждение: ID
-    if action == "warn_id":
-        try:
-            target_id = int(text)
-            if target_id <= 0:
-                raise ValueError
-        except ValueError:
-            await update.message.reply_text("Введи корректный Telegram ID.")
-            return
-
-        if target_id == OWNER_ID:
-            await update.message.reply_text("Нельзя выдать предупреждение владельцу.")
-            context.user_data.pop("admin_action", None)
-            return
-
-        context.user_data["warn_target"] = target_id
-        context.user_data["admin_action"] = "warn_reason"
-        await update.message.reply_text("Напиши причину предупреждения.")
-        return
-
-    if action == "warn_reason":
-        target_id = context.user_data.pop("warn_target")
-        target_user = get_user(db, target_id)
-        target_user["warnings"].append({
-            "reason": text[:300],
-            "by": user_id,
-        })
-        save_db(db)
-        context.user_data.pop("admin_action", None)
-        await update.message.reply_text(
-            f"⚠️ Пользователю {target_id} добавлено предупреждение."
-        )
-
-        try:
-            await context.bot.send_message(
-                chat_id=target_id,
-                text=f"⚠️ Тебе выдано предупреждение.\nПричина: {text[:300]}",
-            )
-        except Exception:
-            pass
-        return
-
-    await update.message.reply_text(
-        "Выбери действие кнопкой ниже.",
-        reply_markup=make_admin_menu(db, user_id),
-    )
-
-
-# ---------------- МАГАЗИН И ПОКУПКИ ----------------
+# =============== МАГАЗИН ===============
 
 async def show_shop(update, db):
     settings = db["_settings"]
@@ -691,15 +225,14 @@ async def show_shop(update, db):
         await update.message.reply_text("🏪 Магазин временно закрыт.")
         return
 
-    products = settings["products"]
     buttons = []
 
-    for product_id, product in products.items():
+    for pid, product in settings["products"].items():
         if product["active"]:
             buttons.append([
                 InlineKeyboardButton(
                     f"{product['name']} — {product['price']} ⭐",
-                    callback_data=f"buy:{product_id}",
+                    callback_data=f"buy:{pid}",
                 )
             ])
 
@@ -719,92 +252,757 @@ async def buy_product(update, context):
 
     db = load_db()
     setup_db(db)
-    settings = db["_settings"]
 
-    if not settings["shop_active"]:
-        await query.message.reply_text("Магазин закрыт.")
+    if not db["_settings"]["shop_active"]:
+        await query.message.reply_text("Магазин временно закрыт.")
         return
 
-    product_id = query.data.split(":", 1)[1]
-    product = settings["products"].get(product_id)
+    pid = query.data.split(":", 1)[1]
+    product = db["_settings"]["products"].get(pid)
 
     if not product or not product["active"]:
         await query.message.reply_text("Этот товар больше недоступен.")
         return
 
-    user_id = query.from_user.id
+    context.user_data["awaiting_proof"] = pid
 
-    await context.bot.send_invoice(
-        chat_id=query.message.chat_id,
-        title=product["name"][:32],
-        description=f"Покупка товара StroGram: {product['name']}"[:255],
-        payload=f"strogram:{product_id}:{user_id}",
-        provider_token="",
-        currency="XTR",
-        prices=[LabeledPrice(product["name"][:32], product["price"])],
+    await query.message.reply_text(
+        f"🛒 Покупка: {product['name']}\n\n"
+        f"💫 Цена: {product['price']} ⭐\n\n"
+        f"👤 Получатель оплаты: {PAYMENT_USERNAME}\n\n"
+        f"Переведи {product['price']} Stars получателю "
+        f"{PAYMENT_USERNAME} доступным способом.\n\n"
+        "После оплаты отправь сюда фотографию подтверждения.\n\n"
+        "⚠️ Скриншот проверяется владельцем вручную. "
+        "Не отправляй пароли, коды входа или личные данные."
     )
 
 
-async def precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.pre_checkout_query
+# =============== ПРИЁМ ФОТО ОПЛАТЫ ===============
 
-    try:
-        parts = query.invoice_payload.split(":")
-        if len(parts) != 3 or parts[0] != "strogram":
-            raise ValueError
-
-        product_id = parts[1]
-        buyer_id = int(parts[2])
-
-        db = load_db()
-        setup_db(db)
-        product = db["_settings"]["products"].get(product_id)
-
-        valid = (
-            buyer_id == query.from_user.id
-            and db["_settings"]["shop_active"]
-            and product is not None
-            and product["active"]
-            and query.currency == "XTR"
-            and query.total_amount == product["price"]
-        )
-
-        if not valid:
-            raise ValueError
-
-        await query.answer(ok=True)
-
-    except (ValueError, TypeError):
-        await query.answer(
-            ok=False,
-            error_message="Не удалось проверить покупку. Попробуй позже.",
-        )
-
-
-async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    payment = update.message.successful_payment
+async def receive_photo(update, context):
     user_id = update.effective_user.id
+    pid = context.user_data.get("awaiting_proof")
+
+    if not pid:
+        await update.message.reply_text(
+            "Сначала выбери товар в магазине."
+        )
+        return
 
     db = load_db()
     setup_db(db)
-    user = get_user(db, user_id)
 
-    user["purchases"].append({
-        "currency": payment.currency,
-        "amount": payment.total_amount,
-        "payload": payment.invoice_payload,
-    })
+    product = db["_settings"]["products"].get(pid)
+
+    if not product or not product["active"]:
+        context.user_data.pop("awaiting_proof", None)
+        await update.message.reply_text("Этот товар больше недоступен.")
+        return
+
+    photo_id = update.message.photo[-1].file_id
+    settings = db["_settings"]
+
+    request_id = str(settings["next_request_id"])
+    settings["next_request_id"] += 1
+
+    settings["requests"][request_id] = {
+        "user_id": user_id,
+        "product_id": pid,
+        "product_name": product["name"],
+        "price": product["price"],
+        "photo_id": photo_id,
+        "status": "pending",
+        "created": datetime.now(timezone.utc).isoformat(),
+        "message": None,
+    }
+
     save_db(db)
+    context.user_data.pop("awaiting_proof", None)
 
     await update.message.reply_text(
-        "✅ Оплата получена!\n\n"
-        "Покупка записана в историю StroGram.\n"
-        "Выдачу самого товара нужно подключить отдельно.",
-        reply_markup=make_menu(db, user_id),
+        f"✅ Фото получено!\n\n"
+        f"Твой запрос №{request_id} отправлен владельцу StroGram.\n"
+        "Ожидай проверки."
+    )
+
+    # Уведомляем всех администраторов с правом обработки запросов
+    admin_ids = [str(OWNER_ID)]
+
+    for aid, rights in settings["admins"].items():
+        if "requests" in rights:
+            admin_ids.append(aid)
+
+    for aid in set(admin_ids):
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "✅ Подтвердить",
+                    callback_data=f"req:approve:{request_id}",
+                ),
+                InlineKeyboardButton(
+                    "❌ Отказать",
+                    callback_data=f"req:reject:{request_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "✍️ Написать ответ",
+                    callback_data=f"req:custom:{request_id}",
+                )
+            ],
+        ])
+
+        try:
+            await context.bot.send_photo(
+                chat_id=int(aid),
+                photo=photo_id,
+                caption=(
+                    f"📥 НОВЫЙ ЗАПРОС №{request_id}\n\n"
+                    f"👤 Покупатель: {user_id}\n"
+                    f"📦 Товар: {product['name']}\n"
+                    f"💫 Цена: {product['price']} ⭐\n"
+                    f"👤 Получатель: {PAYMENT_USERNAME}\n"
+                    f"🕒 Дата: {settings['requests'][request_id]['created']}"
+                ),
+                reply_markup=keyboard,
+            )
+        except Exception:
+            pass
+
+
+# =============== ОБРАБОТКА ЗАПРОСОВ ===============
+
+async def request_action(update, context):
+    query = update.callback_query
+    await query.answer()
+
+    admin_id = query.from_user.id
+    db = load_db()
+    setup_db(db)
+
+    if not has_permission(db, admin_id, "requests"):
+        await query.message.reply_text("⛔ У тебя нет права обрабатывать запросы.")
+        return
+
+    _, action, request_id = query.data.split(":", 2)
+    request = db["_settings"]["requests"].get(request_id)
+
+    if not request:
+        await query.message.reply_text("Запрос не найден.")
+        return
+
+    if request["status"] != "pending":
+        await query.message.reply_text("Этот запрос уже обработан.")
+        return
+
+    if action == "custom":
+        context.user_data["admin_action"] = "request_custom"
+        context.user_data["custom_request_id"] = request_id
+
+        await query.message.reply_text(
+            f"✍️ Напиши сообщение для покупателя по запросу №{request_id}."
+        )
+        return
+
+    buyer_id = request["user_id"]
+
+    if action == "approve":
+        request["status"] = "approved"
+        request["handled_by"] = admin_id
+        save_db(db)
+
+        await context.bot.send_message(
+            chat_id=buyer_id,
+            text=(
+                "✅ Ваш товар одобрен!\n"
+                "Ожидайте выдачи."
+            ),
+        )
+
+        await query.message.reply_text(
+            f"✅ Запрос №{request_id} подтверждён."
+        )
+
+    elif action == "reject":
+        request["status"] = "rejected"
+        request["handled_by"] = admin_id
+        save_db(db)
+
+        await context.bot.send_message(
+            chat_id=buyer_id,
+            text=(
+                "❌ Ваша покупка отклонена.\n\n"
+                "Если оплата была отправлена напрямую получателю, "
+                "возврат необходимо согласовать с владельцем StroGram."
+            ),
+        )
+
+        await query.message.reply_text(
+            f"❌ Запрос №{request_id} отклонён. "
+            "Проверь возврат оплаты отдельно."
+        )
+
+
+# =============== ЗАПРОСЫ ПОКУПОК ===============
+
+async def show_requests(update, db):
+    requests = db["_settings"]["requests"]
+
+    pending = [
+        (rid, req)
+        for rid, req in requests.items()
+        if req["status"] == "pending"
+    ]
+
+    if not pending:
+        await update.message.reply_text("📥 Новых запросов пока нет.")
+        return
+
+    await update.message.reply_text(
+        f"📥 Ожидают проверки: {len(pending)}"
+    )
+
+    for rid, req in pending:
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "Открыть запрос",
+                    callback_data=f"req:open:{rid}",
+                )
+            ]
+        ])
+
+        await update.message.reply_text(
+            f"Запрос №{rid}\n"
+            f"Покупатель: {req['user_id']}\n"
+            f"Товар: {req['product_name']}\n"
+            f"Цена: {req['price']} ⭐",
+            reply_markup=keyboard,
+        )
+
+
+async def open_request(update, context):
+    query = update.callback_query
+    await query.answer()
+
+    admin_id = query.from_user.id
+    db = load_db()
+    setup_db(db)
+
+    if not has_permission(db, admin_id, "requests"):
+        await query.message.reply_text("⛔ Доступ запрещён.")
+        return
+
+    request_id = query.data.split(":")[2]
+    req = db["_settings"]["requests"].get(request_id)
+
+    if not req:
+        await query.message.reply_text("Запрос не найден.")
+        return
+
+    if req["status"] != "pending":
+        await query.message.reply_text("Запрос уже обработан.")
+        return
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "✅ Подтвердить",
+                callback_data=f"req:approve:{request_id}",
+            ),
+            InlineKeyboardButton(
+                "❌ Отказать",
+                callback_data=f"req:reject:{request_id}",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "✍️ Написать ответ",
+                callback_data=f"req:custom:{request_id}",
+            )
+        ],
+    ])
+
+    await context.bot.send_photo(
+        chat_id=admin_id,
+        photo=req["photo_id"],
+        caption=(
+            f"📥 ЗАПРОС №{request_id}\n\n"
+            f"Покупатель: {req['user_id']}\n"
+            f"Товар: {req['product_name']}\n"
+            f"Цена: {req['price']} ⭐\n"
+            f"Статус: ожидает проверки"
+        ),
+        reply_markup=keyboard,
     )
 
 
-# ---------------- ПОЛЬЗОВАТЕЛЬСКИЕ КОМАНДЫ ----------------
+# =============== АДМИНКА ===============
+
+async def handle_admin(update, context, text, db):
+    user_id = update.effective_user.id
+    settings = db["_settings"]
+    products = settings["products"]
+    action = context.user_data.get("admin_action")
+
+    if text == "⬅️ Выйти из админки":
+        context.user_data["admin_mode"] = False
+        context.user_data.pop("admin_action", None)
+        await update.message.reply_text(
+            "Ты вышел из админ-панели.",
+            reply_markup=user_menu(db, user_id),
+        )
+        return
+
+    # Показать товары
+    if text == "📦 Товары":
+        if not has_permission(db, user_id, "products"):
+            await update.message.reply_text("⛔ Нет права.")
+            return
+
+        lines = ["📦 ТОВАРЫ\n"]
+        for pid, p in products.items():
+            status = "🟢 Активен" if p["active"] else "🔴 Выключен"
+            lines.append(
+                f"ID: {pid}\n{p['name']}\nЦена: {p['price']} ⭐\n{status}\n"
+            )
+
+        await update.message.reply_text("\n".join(lines))
+        return
+
+    # Создать товар
+    if text == "➕ Создать товар":
+        if not has_permission(db, user_id, "products"):
+            await update.message.reply_text("⛔ Нет права.")
+            return
+        context.user_data["admin_action"] = "new_name"
+        await update.message.reply_text("Отправь название товара.")
+        return
+
+    # Изменить товар
+    if text == "✏️ Изменить товар":
+        if not has_permission(db, user_id, "products"):
+            await update.message.reply_text("⛔ Нет права.")
+            return
+        context.user_data["admin_action"] = "edit_id"
+        await update.message.reply_text("Отправь ID товара.")
+        return
+
+    # Переключить товар
+    if text == "🔄 Активность товара":
+        if not has_permission(db, user_id, "products"):
+            await update.message.reply_text("⛔ Нет права.")
+            return
+        context.user_data["admin_action"] = "toggle_id"
+        await update.message.reply_text("Отправь ID товара.")
+        return
+
+    # Удалить товар
+    if text == "🗑 Удалить товар":
+        if not has_permission(db, user_id, "products"):
+            await update.message.reply_text("⛔ Нет права.")
+            return
+        context.user_data["admin_action"] = "delete_id"
+        await update.message.reply_text("Отправь ID товара.")
+        return
+
+    # Запросы
+    if text == "📥 Запросы покупок":
+        if not has_permission(db, user_id, "requests"):
+            await update.message.reply_text("⛔ Нет права.")
+            return
+        await show_requests(update, db)
+        return
+
+    # Баланс
+    if text == "💰 Начислить баланс":
+        if not has_permission(db, user_id, "balance"):
+            await update.message.reply_text("⛔ Нет права.")
+            return
+        context.user_data["admin_action"] = "credit_id"
+        await update.message.reply_text("Отправь Telegram ID пользователя.")
+        return
+
+    # Предупреждение
+    if text == "⚠️ Выдать предупреждение":
+        if not has_permission(db, user_id, "warnings"):
+            await update.message.reply_text("⛔ Нет права.")
+            return
+        context.user_data["admin_action"] = "warn_id"
+        await update.message.reply_text("Отправь Telegram ID пользователя.")
+        return
+
+    # Магазин
+    if text == "🏪 Статус магазина":
+        if not has_permission(db, user_id, "shop"):
+            await update.message.reply_text("⛔ Нет права.")
+            return
+
+        settings["shop_active"] = not settings["shop_active"]
+        save_db(db)
+
+        status = "🟢 Активен" if settings["shop_active"] else "🔴 Выключен"
+        await update.message.reply_text(f"Магазин: {status}")
+        return
+
+    # Статистика
+    if text == "📊 Статистика":
+        if not has_permission(db, user_id, "stats"):
+            await update.message.reply_text("⛔ Нет права.")
+            return
+
+        users = [k for k in db if k != "_settings" and k.isdigit()]
+        requests = settings["requests"]
+        pending = sum(1 for r in requests.values() if r["status"] == "pending")
+
+        await update.message.reply_text(
+            f"📊 СТАТИСТИКА StroGram\n\n"
+            f"Пользователей: {len(users)}\n"
+            f"Товаров: {len(products)}\n"
+            f"Администраторов: {len(settings['admins'])}\n"
+            f"Всего запросов: {len(requests)}\n"
+            f"Ожидают проверки: {pending}"
+        )
+        return
+
+    # Выдать админку
+    if text == "👥 Выдать админку":
+        if not is_owner(user_id):
+            await update.message.reply_text("⛔ Только владелец.")
+            return
+        context.user_data["admin_action"] = "grant_admin"
+        await update.message.reply_text("Отправь Telegram ID.")
+        return
+
+    # Снять админку
+    if text == "🚫 Снять админку":
+        if not is_owner(user_id):
+            await update.message.reply_text("⛔ Только владелец.")
+            return
+        context.user_data["admin_action"] = "revoke_admin"
+        await update.message.reply_text("Отправь Telegram ID.")
+        return
+
+    # Изменить права
+    if text == "🔐 Управление правами":
+        if not is_owner(user_id):
+            await update.message.reply_text("⛔ Только владелец.")
+            return
+        context.user_data["admin_action"] = "permission_id"
+        await update.message.reply_text("Отправь Telegram ID администратора.")
+        return
+
+    # Список администраторов
+    if text == "📋 Список админов":
+        if not is_owner(user_id):
+            await update.message.reply_text("⛔ Только владелец.")
+            return
+
+        if not settings["admins"]:
+            await update.message.reply_text("Администраторов пока нет.")
+            return
+
+        lines = ["👥 АДМИНИСТРАТОРЫ\n"]
+        for aid, rights in settings["admins"].items():
+            lines.append(f"ID: {aid}")
+            lines.append("Права: " + (", ".join(rights) if rights else "нет прав"))
+            lines.append("")
+        await update.message.reply_text("\n".join(lines))
+        return
+
+    # Ввод ID для админки
+    if action in ("grant_admin", "revoke_admin", "permission_id"):
+        if not is_owner(user_id):
+            context.user_data.pop("admin_action", None)
+            await update.message.reply_text("⛔ Доступ запрещён.")
+            return
+
+        try:
+            target = str(int(text.strip()))
+            if int(target) <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("Введи корректный Telegram ID.")
+            return
+
+        if int(target) == OWNER_ID:
+            await update.message.reply_text("Нельзя менять права владельца.")
+            context.user_data.pop("admin_action", None)
+            return
+
+        if action == "grant_admin":
+            settings["admins"].setdefault(target, [])
+            save_db(db)
+            context.user_data.pop("admin_action", None)
+            await update.message.reply_text(f"✅ Админка выдана пользователю {target}.")
+            return
+
+        if action == "revoke_admin":
+            settings["admins"].pop(target, None)
+            save_db(db)
+            context.user_data.pop("admin_action", None)
+            await update.message.reply_text(f"🚫 Админка пользователя {target} снята.")
+            return
+
+        if action == "permission_id":
+            if target not in settings["admins"]:
+                await update.message.reply_text("Сначала выдай этому человеку админку.")
+                context.user_data.pop("admin_action", None)
+                return
+
+            context.user_data["permission_target"] = target
+            context.user_data["admin_action"] = "permission_value"
+
+            lines = ["🔐 ПРАВА\n"]
+            for key, name in PERMISSIONS.items():
+                lines.append(f"{key} — {name}")
+            lines += [
+                "",
+                "Отправь нужные права через запятую.",
+                "Например: products,requests,warnings",
+                "all — все права",
+                "none — забрать все права",
+            ]
+            await update.message.reply_text("\n".join(lines))
+            return
+
+    # Сохранить права
+    if action == "permission_value":
+        if not is_owner(user_id):
+            context.user_data.pop("admin_action", None)
+            await update.message.reply_text("⛔ Доступ запрещён.")
+            return
+
+        target = context.user_data.get("permission_target")
+        if not target or target not in settings["admins"]:
+            context.user_data.pop("admin_action", None)
+            await update.message.reply_text("Администратор не найден.")
+            return
+
+        value = text.strip().lower()
+
+        if value == "all":
+            rights = list(PERMISSIONS.keys())
+        elif value == "none":
+            rights = []
+        else:
+            rights = [x.strip() for x in value.split(",") if x.strip()]
+            invalid = [x for x in rights if x not in PERMISSIONS]
+            if invalid:
+                await update.message.reply_text(
+                    "Неизвестные права: " + ", ".join(invalid)
+                )
+                return
+
+        settings["admins"][target] = list(dict.fromkeys(rights))
+        save_db(db)
+        context.user_data.pop("admin_action", None)
+        context.user_data.pop("permission_target", None)
+
+        await update.message.reply_text(
+            f"✅ Права пользователя {target} обновлены."
+        )
+        return
+
+    # Создание товара
+    if action == "new_name":
+        context.user_data["new_name"] = text.strip()[:60]
+        context.user_data["admin_action"] = "new_price"
+        await update.message.reply_text("Отправь цену в Stars.")
+        return
+
+    if action == "new_price":
+        try:
+            price = int(text)
+            if price < 1:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("Цена должна быть числом больше нуля.")
+            return
+
+        context.user_data["new_price"] = price
+        context.user_data["admin_action"] = "new_active"
+        await update.message.reply_text("Активировать товар? Отправь 1 или 0.")
+        return
+
+    if action == "new_active":
+        if text not in ("0", "1"):
+            await update.message.reply_text("Отправь 1 или 0.")
+            return
+
+        ids = [int(x) for x in products if x.isdigit()]
+        pid = str(max(ids, default=0) + 1)
+
+        products[pid] = {
+            "name": context.user_data.pop("new_name"),
+            "price": context.user_data.pop("new_price"),
+            "active": text == "1",
+        }
+
+        save_db(db)
+        context.user_data.pop("admin_action", None)
+        await update.message.reply_text(f"✅ Товар создан. ID: {pid}")
+        return
+
+    # Изменение товара
+    if action == "edit_id":
+        if text not in products:
+            await update.message.reply_text("Товар не найден.")
+            return
+
+        context.user_data["edit_id"] = text
+        context.user_data["admin_action"] = "edit_name"
+        await update.message.reply_text("Отправь новое название.")
+        return
+
+    if action == "edit_name":
+        context.user_data["edit_name"] = text.strip()[:60]
+        context.user_data["admin_action"] = "edit_price"
+        await update.message.reply_text("Отправь новую цену.")
+        return
+
+    if action == "edit_price":
+        try:
+            price = int(text)
+            if price < 1:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("Цена должна быть числом больше нуля.")
+            return
+
+        pid = context.user_data.pop("edit_id")
+        products[pid]["name"] = context.user_data.pop("edit_name")
+        products[pid]["price"] = price
+        save_db(db)
+
+        context.user_data.pop("admin_action", None)
+        await update.message.reply_text("✅ Товар изменён.")
+        return
+
+    # Активность товара
+    if action == "toggle_id":
+        if text not in products:
+            await update.message.reply_text("Товар не найден.")
+            return
+
+        products[text]["active"] = not products[text]["active"]
+        save_db(db)
+        context.user_data.pop("admin_action", None)
+        await update.message.reply_text("✅ Статус товара изменён.")
+        return
+
+    # Удаление товара
+    if action == "delete_id":
+        if text not in products:
+            await update.message.reply_text("Товар не найден.")
+            return
+
+        del products[text]
+        save_db(db)
+        context.user_data.pop("admin_action", None)
+        await update.message.reply_text("🗑 Товар удалён.")
+        return
+
+    # Начисление баланса
+    if action == "credit_id":
+        try:
+            target = int(text)
+            if target <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("Неверный Telegram ID.")
+            return
+
+        context.user_data["credit_target"] = target
+        context.user_data["admin_action"] = "credit_amount"
+        await update.message.reply_text("Отправь сумму начисления.")
+        return
+
+    if action == "credit_amount":
+        try:
+            amount = int(text)
+            if amount <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("Сумма должна быть больше нуля.")
+            return
+
+        target = context.user_data.pop("credit_target")
+        get_user(db, target)["balance"] += amount
+        save_db(db)
+        context.user_data.pop("admin_action", None)
+        await update.message.reply_text(f"✅ Начислено пользователю {target}.")
+        return
+
+    # Предупреждения
+    if action == "warn_id":
+        try:
+            target = int(text)
+            if target <= 0 or target == OWNER_ID:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("Неверный ID или запрещённая цель.")
+            return
+
+        context.user_data["warn_target"] = target
+        context.user_data["admin_action"] = "warn_reason"
+        await update.message.reply_text("Напиши причину предупреждения.")
+        return
+
+    if action == "warn_reason":
+        target = context.user_data.pop("warn_target")
+        get_user(db, target)["warnings"].append({
+            "reason": text[:300],
+            "by": user_id,
+        })
+        save_db(db)
+        context.user_data.pop("admin_action", None)
+
+        await update.message.reply_text("⚠️ Предупреждение добавлено.")
+
+        try:
+            await context.bot.send_message(
+                chat_id=target,
+                text=f"⚠️ Тебе выдано предупреждение.\nПричина: {text[:300]}",
+            )
+        except Exception:
+            pass
+        return
+
+    # Ответ покупателю
+    if action == "request_custom":
+        request_id = context.user_data.pop("custom_request_id", None)
+        req = settings["requests"].get(request_id) if request_id else None
+
+        if not req or req["status"] != "pending":
+            context.user_data.pop("admin_action", None)
+            await update.message.reply_text("Запрос уже обработан или не найден.")
+            return
+
+        await context.bot.send_message(
+            chat_id=req["user_id"],
+            text=text[:3000],
+        )
+
+        req["status"] = "answered"
+        req["handled_by"] = user_id
+        req["message"] = text[:3000]
+        save_db(db)
+
+        context.user_data.pop("admin_action", None)
+        await update.message.reply_text(
+            f"✉️ Ответ отправлен покупателю по запросу №{request_id}."
+        )
+        return
+
+    await update.message.reply_text(
+        "Выбери действие в админ-панели.",
+        reply_markup=admin_menu(db, user_id),
+    )
+
+
+# =============== ПОЛЬЗОВАТЕЛЬСКИЕ ФУНКЦИИ ===============
 
 async def handle_user(update, context, text, db):
     user_id = update.effective_user.id
@@ -817,17 +1015,17 @@ async def handle_user(update, context, text, db):
             )
             return
 
-        # Это демонстрационный номер, не настоящий номер для SMS.
         number = "+999" + "".join(
             str(random.randint(0, 9)) for _ in range(9)
         )
+
         user["number"] = number
         user["free_used"] = True
         save_db(db)
 
         await update.message.reply_text(
-            f"🎁 Твой бесплатный тестовый номер:\n{number}\n\n"
-            "Это демонстрационный номер. SMS на него не принимаются."
+            f"🎁 Твой тестовый номер: {number}\n\n"
+            "Это демонстрационный номер, SMS на него не принимаются."
         )
 
     elif text == "📋 Мои номера":
@@ -862,17 +1060,17 @@ async def handle_user(update, context, text, db):
 
     elif text == "🆘 Поддержка":
         await update.message.reply_text(
-            "🆘 По вопросам работы StroGram обратись к владельцу бота."
+            f"🆘 Поддержка StroGram\nВладелец: {PAYMENT_USERNAME}"
         )
 
     else:
         await update.message.reply_text(
             "Выбери действие в меню.",
-            reply_markup=make_menu(db, user_id),
+            reply_markup=user_menu(db, user_id),
         )
 
 
-# ---------------- ОБРАБОТЧИКИ ----------------
+# =============== ОБЩИЙ ТЕКСТОВЫЙ ОБРАБОТЧИК ===============
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
@@ -905,23 +1103,22 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await handle_user(update, context, text, db)
-    save_db(db)
 
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def help_command(update, context):
     await update.message.reply_text(
         "/start — главное меню\n"
-        "/admin — админ-панель (только администраторы)\n"
+        "/admin — админ-панель\n"
         "/help — помощь"
     )
 
 
-# ---------------- ЗАПУСК БОТА ----------------
+# =============== ЗАПУСК ===============
 
 def main():
     if not BOT_TOKEN:
         raise RuntimeError(
-            "Не задан BOT_TOKEN. Добавь токен в переменные окружения хостинга."
+            "Не задан BOT_TOKEN в переменных окружения хостинга."
         )
 
     db = load_db()
@@ -934,12 +1131,22 @@ def main():
     app.add_handler(CommandHandler("admin", open_admin))
     app.add_handler(CommandHandler("help", help_command))
 
-    app.add_handler(PreCheckoutQueryHandler(precheckout))
     app.add_handler(
-        MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment)
+        CallbackQueryHandler(buy_product, pattern=r"^buy:")
     )
-    app.add_handler(CallbackQueryHandler(buy_product, pattern=r"^buy:"))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_handler(
+        CallbackQueryHandler(request_action, pattern=r"^req:(approve|reject|custom):")
+    )
+    app.add_handler(
+        CallbackQueryHandler(open_request, pattern=r"^req:open:")
+    )
+
+    app.add_handler(
+        MessageHandler(filters.PHOTO, receive_photo)
+    )
+    app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
+    )
 
     print("StroGram запущен.")
     app.run_polling()
