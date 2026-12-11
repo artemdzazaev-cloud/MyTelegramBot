@@ -198,15 +198,25 @@ def admin_inline_keyboard(uid):
 # ================= СТАРТ И КОМАНДЫ =================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    get_user(update.effective_user.id)
+    uid = update.effective_user.id
+    get_user(uid)
     save_db()
-    await update.message.reply_text(
-        "👋 Добро пожаловать в StroGram!\nВыбери раздел:",
-        reply_markup=ReplyKeyboardRemove()
-    )
+
+    # Нижняя админ-панель сразу появляется владельцу и администраторам.
+    if is_admin(uid):
+        await update.message.reply_text(
+            "👋 Добро пожаловать в StroGram!\\n"
+            "Нижняя клавиатура — админ-панель.",
+            reply_markup=admin_reply_keyboard(uid)
+        )
+    else:
+        await update.message.reply_text(
+            "👋 Добро пожаловать в StroGram!\\nВыбери раздел:"
+        )
+
     await update.message.reply_text(
         "Главное меню:",
-        reply_markup=main_keyboard(update.effective_user.id)
+        reply_markup=main_keyboard(uid)
     )
 
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
